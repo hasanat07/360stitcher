@@ -13,6 +13,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Verify release source
+        shell: pwsh
+        run: |
+          $expected = '1d29aad07dd8d49a38aa8446a1590442659cd3ec'
+          git fetch --depth=1 origin $expected
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --exit-code $expected HEAD -- app.py stitch.py alignment.py viewer.py branding.py requirements.txt assets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Install packaging and test dependencies
         run: python -m pip install -r requirements.txt pyinstaller pywinauto
       - name: Build standalone executable
@@ -72,7 +80,7 @@ jobs:
               keys(str(capture))
               keys("{TAB}{TAB}")
               keys(str(output))
-              keys("{TAB}{TAB}{F4}{HOME}{ENTER}{TAB}{SPACE}")
+              keys("{TAB}{TAB}{DOWN}{HOME}{ENTER}{TAB}{SPACE}")
               until=time.monotonic()+270
               while not output.is_file() and time.monotonic()<until:
                   if process.poll() is not None:
@@ -100,3 +108,11 @@ jobs:
         with:
           name: windows-smoke-diagnostics
           path: smoke-window.png
+      - name: Package the tested executable
+        shell: pwsh
+        run: Compress-Archive -Path dist/360Stitcher.exe -DestinationPath 360Stitcher-Windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tested-windows-release
+          path: 360Stitcher-Windows.zip
+          if-no-files-found: error
