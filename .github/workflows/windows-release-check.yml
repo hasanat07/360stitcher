@@ -1,0 +1,102 @@
+name: Test Windows release candidate
+on:
+  push:
+    branches: [windows-release-check-v5]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install packaging and test dependencies
+        run: python -m pip install -r requirements.txt pyinstaller pywinauto
+      - name: Build standalone executable
+        run: pyinstaller --noconfirm --clean --onefile --windowed --name 360Stitcher --icon assets/app.ico --add-data "assets;assets" app.py
+      - name: Launch executable and stitch a synthetic DJI-style capture
+        shell: pwsh
+        run: |
+          @'
+          import csv, math, random, subprocess, time
+          from pathlib import Path
+          import cv2
+          import numpy as np
+          from PIL import Image, ImageDraw
+          from pywinauto import Desktop, keyboard
+          from alignment import basis
+
+          capture = Path("synthetic_capture").resolve()
+          capture.mkdir()
+          output = Path("release-smoke.jpg").resolve()
+          rng = random.Random(19)
+          canvas = Image.new("RGB", (3072, 1536), "#aad2dd")
+          draw = ImageDraw.Draw(canvas)
+          for i in range(18000):
+              x, y, r = rng.randrange(3072), rng.randrange(1536), rng.randrange(2, 18)
+              color = tuple(rng.randrange(35, 248) for _ in range(3))
+              for xx in (x-3072, x, x+3072):
+                  draw.ellipse((xx-r, y-r, xx+r, y+r), fill=color)
+          texture = np.asarray(canvas)
+          edge = 640
+          f = edge * 24 / 43.2666 * math.sqrt(2)
+          xx, yy = np.meshgrid((np.arange(edge)-edge/2)/f, (np.arange(edge)-edge/2)/f)
+          rays = np.stack((xx, yy, np.ones_like(xx)), axis=-1)
+          angles = [(yaw, pitch) for pitch in (-54,0,54) for yaw in range(0,360,45)] + [(0,-90),(0,90)]
+          with (capture / "capture.csv").open("w", newline="") as fp:
+              writer = csv.writer(fp)
+              writer.writerow(("FileName","GimbalYawDegree","GimbalPitchDegree"))
+              for i, (yaw,pitch) in enumerate(angles):
+                  x,y,z = np.moveaxis(rays @ basis(math.radians(yaw), math.radians(pitch)).T,-1,0)
+                  u = (np.arctan2(x,y)/(2*math.pi)+.5)*3072-.5
+                  v = (.5-np.arctan2(z,np.hypot(x,y))/math.pi)*1536-.5
+                  frame = cv2.remap(texture,u.astype("float32"),v.clip(0,1535).astype("float32"),cv2.INTER_LINEAR,borderMode=cv2.BORDER_WRAP)
+                  name = f"PANO{i+1:04}.JPG"
+                  Image.fromarray(frame).save(capture/name,quality=97)
+                  writer.writerow((name,yaw,pitch))
+          exe = Path("dist/360Stitcher.exe").resolve()
+          process = subprocess.Popen([str(exe)])
+          try:
+              desktop = Desktop(backend="win32")
+              win = desktop.window(title_re=r"360 Stitcher.*Ahmad.*")
+              win.wait("visible enabled",timeout=60)
+              print("Packaged window opened:",win.window_text(),flush=True)
+              win.set_focus()
+              def keys(value):
+                  keyboard.send_keys(value, pause=.15, with_spaces=True)
+              # Tk traverses source, browse, output, browse, resolution, stitch.
+              keys("{TAB}")
+              keys(str(capture))
+              keys("{TAB}{TAB}")
+              keys(str(output))
+              keys("{TAB}{TAB}{F4}{HOME}{ENTER}{TAB}{SPACE}")
+              until=time.monotonic()+270
+              while not output.is_file() and time.monotonic()<until:
+                  if process.poll() is not None:
+                      raise RuntimeError("Packaged application stopped before exporting")
+                  time.sleep(2)
+              if not output.is_file():
+                  try:
+                      win.capture_as_image().save("smoke-window.png")
+                  except Exception:
+                      pass
+                  raise RuntimeError("Packaged GUI did not produce the test panorama")
+              with Image.open(output) as image:
+                  image.load()
+                  assert image.format=="JPEG" and image.width==2*image.height, (image.format,image.size)
+                  pixels=np.asarray(image.resize((360,180)))
+                  assert np.mean(np.max(pixels,axis=2)>12)>.95, "Incomplete spherical coverage in complete synthetic capture"
+                  print("Packaged GUI exported a valid 2:1 JPEG",image.size,flush=True)
+              assert Path(str(output)+".alignment.json").is_file(), "DJI metadata alignment was not exercised"
+          finally:
+              process.terminate()
+          '@ | Set-Content -Encoding UTF8 windows_release_smoke.py
+          python windows_release_smoke.py
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: windows-smoke-diagnostics
+          path: smoke-window.png
